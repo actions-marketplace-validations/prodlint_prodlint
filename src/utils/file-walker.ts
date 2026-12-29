@@ -1,16 +1,29 @@
 import fg from 'fast-glob'
-import { readFile, stat, realpath } from 'node:fs/promises'
-import { resolve, extname, sep } from 'node:path'
-import { buildCommentMap } from './patterns.js'
+import { existsSync } from 'node:fs'
+import { resolve, extname, basename, join } from 'node:path'
+import { buildCommentMap, commentMapOf, blankOut } from './patterns.js'
+import { readTsconfigs } from './tsconfig.js'
+import { readBundlerAliases } from './bundler-aliases.js'
 import { parseFile } from './ast.js'
-import { DEPENDENCY_TO_FRAMEWORK, RATE_LIMIT_FRAMEWORKS } from './frameworks.js'
-import type { FileContext, ProjectContext } from '../types.js'
+import { readPackages, hasRateLimitPackage } from './package-scope.js'
+import { matcherExcludesApi, matcherExcludesPages } from './middleware-matcher.js'
+import { readProjectFile } from './project-files.js'
+import { readModules } from './modules.js'
+import { isServerPackage, readServers } from './server-routes.js'
+import type { FileContext, PackageScope, ProjectContext } from '../types.js'
 
 const DEFAULT_IGNORES = [
   '**/node_modules/**',
   '**/dist/**',
   '**/build/**',
   '**/.next/**',
+  // What Nuxt, SvelteKit, Vercel's and Cloudflare's builds write
+  '**/.nuxt/**',
+  '**/.output/**',
+  '**/.svelte-kit/**',
+  '**/.vercel/**',
+  '**/.open-next/**',
+  '**/.wrangler/**',
   '**/.git/**',
   '**/coverage/**',
   '**/*.min.js',
@@ -21,16 +34,41 @@ const DEFAULT_IGNORES = [
   '**/bun.lockb',
   '**/*.map',
   '**/*.d.ts',
+  '**/*.d.mts',
+  '**/*.d.cts',
+  // Yarn itself, and the file it writes in place of node_modules
+  '**/.yarn/**',
+  '**/.pnp.*',
 ]
 
 const SCAN_EXTENSIONS = [
-  'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs',
+  'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts',
   'json', 'sql',
 ]
 
 const AST_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'])
 
-const MAX_FILE_SIZE = 1024 * 1024 // 1MB
+// Next.js runs middleware from the app root or src/. Next.js 16 renamed the file to proxy.
+const MIDDLEWARE_FILES = [
+  'middleware.ts', 'middleware.js', 'src/middleware.ts', 'src/middleware.js',
+  'proxy.ts', 'proxy.js', 'src/proxy.ts', 'src/proxy.js',
+]
+
+const MIDDLEWARE_AUTH_PATTERNS = [
+  /getSession/i, /getUser/i, /auth\(\)/, /withAuth/i,
+  /clerkMiddleware/i, /authMiddleware/i, /NextAuth/i,
+  /supabase.*auth/i, /createMiddlewareClient/i,
+  /getToken/i, /verifyToken/i, /jwt/i, /updateSession/i,
+  // Auth.js: export { auth as proxy } from '@/auth', export default auth((req) => …)
+  /\bauth\s+as\s+(?:proxy|middleware|default)\b/, /\bauth\(/,
+  // NextAuth v4: export { default } from 'next-auth/middleware'
+  /['"]next-auth\/middleware['"]/,
+]
+
+const MIDDLEWARE_RATE_LIMIT_PATTERNS = [/rateLimit/i, /throttle/i]
+// Calling one, which is more than a word in the file can say: a comment says nothing, and throttle()
+// usually paces something
+const MIDDLEWARE_RATE_LIMIT_CALL = /(?:(?:\br|R|[-_]r)ate[-_]?[lL]imit|(?:\bl|L)imiter)\w*(?:\s*\.\s*\w+)?\s*\(/
 
 export async function walkFiles(
   root: string,
@@ -59,19 +97,14 @@ export async function readFileContext(
 ): Promise<FileContext | null> {
   try {
     const absolutePath = resolve(root, relativePath)
-
-    // Verify the resolved path stays within the project root
-    const realRoot = await realpath(root)
-    const realFile = await realpath(absolutePath)
-    if (!realFile.startsWith(realRoot + sep) && realFile !== realRoot) return null
-
-    // Skip files over 1MB
-    const fileStats = await stat(absolutePath)
-    if (fileStats.size > MAX_FILE_SIZE) return null
-
-    const content = await readFile(absolutePath, 'utf-8')
-    const lines = content.split(/\r?\n|\r/)
-    const ext = extname(relativePath).slice(1) // remove leading dot
+    // Skips a file over 1MB, and one that a link puts outside the project
+    const content = await readProjectFile(root, relativePath)
+    // Every line end JavaScript knows, or the tree's line numbers drift from these after a U+2028
+    const lines = content.split(/\r\n|[\n\r\u2028\u2029]/)
+    // .mts and .cts are TypeScript by another name, and no rule has to know them
+    const rawExt = extname(relativePath).slice(1).replace(/^[mc]ts$/, 'ts')
+    // Dotenv files (.env, .env.local, ...) have no real extension: extname() gives '' or 'local'
+    const ext = /^\.env(?:\.|$)/.test(basename(relativePath)) && !SCAN_EXTENSIONS.includes(rawExt) ? 'env' : rawExt
 
     // Parse AST for JS/TS files (non-fatal on failure)
     let ast: FileContext['ast'] = undefined
@@ -89,7 +122,7 @@ export async function readFileContext(
       content,
       lines,
       ext,
-      commentMap: buildCommentMap(lines),
+      commentMap: ast?.comments ? commentMapOf(lines, ast.comments) : buildCommentMap(lines),
       ast,
     }
   } catch {
@@ -98,242 +131,75 @@ export async function readFileContext(
 }
 
 /**
- * Detect workspace patterns from package.json and pnpm-workspace.yaml.
+ * @param files every scanned path
+ * @param sources the scanned files once read: what they import links one package to another
  */
-async function getWorkspacePatterns(root: string, packageJson: Record<string, unknown> | null): Promise<string[]> {
-  const patterns: string[] = []
-
-  // npm/yarn: "workspaces" field in package.json
-  if (packageJson) {
-    const workspaces = packageJson.workspaces
-    if (Array.isArray(workspaces)) {
-      patterns.push(...workspaces)
-    } else if (workspaces && typeof workspaces === 'object' && Array.isArray((workspaces as any).packages)) {
-      patterns.push(...(workspaces as any).packages)
-    }
-  }
-
-  // pnpm: pnpm-workspace.yaml
-  try {
-    const raw = await readFile(resolve(root, 'pnpm-workspace.yaml'), 'utf-8')
-    let inPackages = false
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim()
-      if (/^packages\s*:/.test(trimmed)) {
-        inPackages = true
-        continue
-      }
-      if (inPackages) {
-        if (/^-\s+/.test(trimmed)) {
-          const glob = trimmed.replace(/^-\s+/, '').replace(/^['"]|['"]$/g, '')
-          if (glob) patterns.push(glob)
-        } else if (trimmed && !trimmed.startsWith('#')) {
-          break // new top-level key
-        }
-      }
-    }
-  } catch {
-    // No pnpm-workspace.yaml
-  }
-
-  return patterns
-}
-
-/**
- * Collect workspace package names and their dependencies.
- */
-async function collectWorkspaceDependencies(root: string, patterns: string[]): Promise<Set<string>> {
-  const deps = new Set<string>()
-  const globPatterns = patterns.map(p => `${p}/package.json`)
-
-  try {
-    const pkgFiles = await fg(globPatterns, {
-      cwd: root,
-      absolute: false,
-      ignore: ['**/node_modules/**'],
-    })
-
-    for (const pkgFile of pkgFiles) {
-      try {
-        const raw = await readFile(resolve(root, pkgFile), 'utf-8')
-        const pkg = JSON.parse(raw)
-        // Add workspace package name (importable by other workspace packages)
-        if (pkg.name) deps.add(pkg.name)
-        // Merge dependencies
-        for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
-          if (pkg[key] && typeof pkg[key] === 'object') {
-            for (const dep of Object.keys(pkg[key])) {
-              deps.add(dep)
-            }
-          }
-        }
-      } catch {
-        // Invalid package.json in workspace
-      }
-    }
-  } catch {
-    // Glob failed
-  }
-
-  return deps
-}
-
-/**
- * Collect dependencies from nested package.json files that aren't part of a declared
- * workspace — e.g. a plain `packages/` directory with no `workspaces` field. Those
- * manifests still declare real dependencies, so imports inside them aren't hallucinated.
- */
-async function collectNestedPackageDependencies(root: string): Promise<Set<string>> {
-  const deps = new Set<string>()
-
-  try {
-    const pkgFiles = await fg(['**/package.json'], {
-      cwd: root,
-      absolute: false,
-      ignore: ['**/node_modules/**', 'package.json'],
-    })
-
-    for (const pkgFile of pkgFiles) {
-      try {
-        const raw = await readFile(resolve(root, pkgFile), 'utf-8')
-        const pkg = JSON.parse(raw)
-        if (pkg.name) deps.add(pkg.name)
-        for (const key of ['dependencies', 'devDependencies', 'peerDependencies']) {
-          if (pkg[key] && typeof pkg[key] === 'object') {
-            for (const dep of Object.keys(pkg[key])) {
-              deps.add(dep)
-            }
-          }
-        }
-      } catch {
-        // Invalid nested package.json
-      }
-    }
-  } catch {
-    // Glob failed
-  }
-
-  return deps
-}
-
 export async function buildProjectContext(
   root: string,
   files: string[],
+  sources: FileContext[] = [],
 ): Promise<ProjectContext> {
   let packageJson: Record<string, unknown> | null = null
-  let declaredDependencies = new Set<string>()
   let tsconfigPaths = new Set<string>()
+  let tsconfigs: ProjectContext['tsconfigs']
   let hasAuthMiddleware = false
-  let hasRateLimiting = false
-  const detectedFrameworks = new Set<string>()
+  let authMiddlewareExcludesApi = false
+  let authMiddlewareExcludesPages = false
+  let rateLimitsInMiddleware = false
   let gitignoreContent: string | null = null
   let envInGitignore = false
 
   // Read package.json
   try {
-    const raw = await readFile(resolve(root, 'package.json'), 'utf-8')
-    packageJson = JSON.parse(raw)
-    const deps = {
-      ...(packageJson?.dependencies as Record<string, string> ?? {}),
-      ...(packageJson?.devDependencies as Record<string, string> ?? {}),
-      ...(packageJson?.peerDependencies as Record<string, string> ?? {}),
-    }
-    declaredDependencies = new Set(Object.keys(deps))
+    packageJson = JSON.parse(await readProjectFile(root, 'package.json'))
   } catch {
     // No package.json or invalid JSON
   }
 
-  // Monorepo workspace support: merge workspace deps
-  const workspacePatterns = await getWorkspacePatterns(root, packageJson)
-  if (workspacePatterns.length > 0) {
-    const workspaceDeps = await collectWorkspaceDependencies(root, workspacePatterns)
-    for (const dep of workspaceDeps) {
-      declaredDependencies.add(dep)
-    }
-  }
-
-  // Nested packages that aren't declared workspaces still declare real dependencies.
-  const nestedDeps = await collectNestedPackageDependencies(root)
-  for (const dep of nestedDeps) {
-    declaredDependencies.add(dep)
-  }
-
-  // Detect frameworks from dependencies (after workspace merging)
-  for (const dep of declaredDependencies) {
-    const framework = DEPENDENCY_TO_FRAMEWORK[dep]
-    if (framework) {
-      detectedFrameworks.add(framework)
-    }
-  }
-
-  // Check for centralized rate limiting
-  for (const framework of detectedFrameworks) {
-    if (RATE_LIMIT_FRAMEWORKS.has(framework)) {
-      hasRateLimiting = true
-      break
-    }
-  }
+  // Every package.json in the tree. Any of them can declare what a file imports, but a
+  // file's frameworks are its own package's: an example app's ORM says nothing about the
+  // code next to it. The root's are the project's
+  const { declaredDependencies, frameworks } = await readPackages(root, sources)
+  const detectedFrameworks = frameworks.get('') ?? new Set<string>()
+  // Centralized rate limiting: a package for it, or the middleware below
+  let rateLimitMiddleware = false
 
   // Read tsconfig.json to extract path aliases
   try {
-    const raw = await readFile(resolve(root, 'tsconfig.json'), 'utf-8')
-    // Strip single-line comments (tsconfig allows them)
-    const stripped = raw.replace(/\/\/.*$/gm, '')
-    const tsconfig = JSON.parse(stripped)
-    const paths = tsconfig?.compilerOptions?.paths as Record<string, string[]> | undefined
-    if (paths) {
-      for (const alias of Object.keys(paths)) {
-        // @components/* → @components
-        // @/* → @/
-        const prefix = alias.replace(/\/?\*$/, '')
-        if (prefix) tsconfigPaths.add(prefix)
-      }
-    }
+    // The root's and every nested one: a file is judged by the config nearest above it. The
+    // root's `paths` stay good for every file, as they were
+    tsconfigs = await readTsconfigs(root, files)
+    tsconfigPaths = tsconfigs.get('')?.paths ?? tsconfigPaths
   } catch {
     // No tsconfig.json
   }
 
-  // Check for auth middleware (middleware.ts or middleware.js in root)
-  try {
-    for (const name of ['middleware.ts', 'middleware.js', 'src/middleware.ts', 'src/middleware.js']) {
-      try {
-        const content = await readFile(resolve(root, name), 'utf-8')
-        const authPatterns = [
-          /getSession/i, /getUser/i, /auth\(\)/, /withAuth/i,
-          /clerkMiddleware/i, /authMiddleware/i, /NextAuth/i,
-          /supabase.*auth/i, /createMiddlewareClient/i,
-          /getToken/i, /verifyToken/i, /jwt/i, /updateSession/i,
-        ]
-        if (authPatterns.some(p => p.test(content))) {
-          hasAuthMiddleware = true
-          break
-        }
-      } catch {
-        // File doesn't exist
-      }
+  // Check the middleware for auth and rate limiting that cover every route
+  for (const name of MIDDLEWARE_FILES) {
+    let content: string
+    try {
+      content = await readProjectFile(root, name)
+    } catch {
+      continue // File doesn't exist
     }
-  } catch {
-    // No middleware
-  }
-
-  // Also check for rate limiting in middleware files if not already detected from deps
-  if (!hasRateLimiting) {
-    for (const name of ['middleware.ts', 'middleware.js', 'src/middleware.ts', 'src/middleware.js']) {
-      try {
-        const content = await readFile(resolve(root, name), 'utf-8')
-        if (/rateLimit/i.test(content) || /throttle/i.test(content)) {
-          hasRateLimiting = true
-          break
-        }
-      } catch {
-        // File doesn't exist
-      }
+    // Clerk's protects no route until it's told to: https://clerk.com/docs/reference/nextjs/clerk-middleware
+    const code = blankOut(content, true)
+    const attachesOnly = /\bclerkMiddleware\s*\(/.test(code) && !/\bprotect\b|\bredirectToSign(?:In|Up)\b|\b(?:user|session)Id\b|\bisAuthenticated\b/.test(code)
+    // Without its comments: // TODO: add auth here, e.g. a jwt
+    if (!attachesOnly && MIDDLEWARE_AUTH_PATTERNS.some(p => p.test(blankOut(content, false)))) {
+      // Its matcher may keep it off /api, or on /api alone; with two auth files, both must agree
+      authMiddlewareExcludesApi = (!hasAuthMiddleware || authMiddlewareExcludesApi) && matcherExcludesApi(content, name)
+      authMiddlewareExcludesPages = (!hasAuthMiddleware || authMiddlewareExcludesPages) && matcherExcludesPages(content, name)
+      hasAuthMiddleware = true
     }
+    if (MIDDLEWARE_RATE_LIMIT_PATTERNS.some(p => p.test(content))) rateLimitMiddleware = true
+    // A matcher that keeps it on /api never runs on an action's POST
+    if (MIDDLEWARE_RATE_LIMIT_CALL.test(blankOut(content, true)) && !matcherExcludesPages(content, name)) rateLimitsInMiddleware = true
   }
 
   // Read .gitignore
   try {
-    gitignoreContent = await readFile(resolve(root, '.gitignore'), 'utf-8')
+    gitignoreContent = await readProjectFile(root, '.gitignore')
     envInGitignore = /^\.env$/m.test(gitignoreContent) ||
       /^\.env\*$/m.test(gitignoreContent) ||
       /^\.env\.\*$/m.test(gitignoreContent) ||
@@ -342,16 +208,34 @@ export async function buildProjectContext(
     // No .gitignore
   }
 
+  // One scope per set of frameworks: the packages of a workspace share theirs
+  const scopes = new Map<Set<string>, PackageScope>()
+  const packageScopes = new Map<string, PackageScope>()
+  for (const [folder, own] of frameworks) {
+    if (!scopes.has(own)) scopes.set(own, { frameworks: own, hasRateLimiting: rateLimitMiddleware || hasRateLimitPackage(own) })
+    packageScopes.set(folder, scopes.get(own)!)
+  }
+
   return {
     root,
     packageJson,
     declaredDependencies,
     tsconfigPaths,
+    tsconfigs,
+    bundlerAliases: readBundlerAliases(sources),
+    servesRoutes: [...declaredDependencies].some(isServerPackage),
+    // Read when a rule first asks: what a router's file doesn't show is where it's mounted
+    servers: readServers(sources, readModules(sources), { packageScopes }),
     hasAuthMiddleware,
-    hasRateLimiting,
+    authMiddlewareExcludesApi,
+    authMiddlewareExcludesPages,
+    hasRateLimiting: rateLimitMiddleware || hasRateLimitPackage(detectedFrameworks),
+    rateLimitsInMiddleware,
     detectedFrameworks,
+    packageScopes,
     gitignoreContent,
     envInGitignore,
+    isGitRoot: existsSync(join(root, '.git')),
     allFiles: files,
   }
 }

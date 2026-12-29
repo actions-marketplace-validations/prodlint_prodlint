@@ -66,12 +66,86 @@ export function buildCommentMap(lines: string[]): boolean[] {
 }
 
 /**
+ * The same from what the parser took for comments. How a line starts says less: a block comment that
+ * ends before the code on its line hid that code from the rules that read lines, and a line of a
+ * template literal that starts with one hid the rest of the file. Block comments only, as above: rules
+ * read the // ones themselves, a TODO for one.
+ */
+export function commentMapOf(lines: string[], comments: { type: string; loc?: { start: { line: number; column: number }; end: { line: number; column: number } } | null }[]): boolean[] {
+  const map = new Array<boolean>(lines.length).fill(false)
+  // Where comments start and end on a line that may have code too
+  const parts = new Map<number, [number, number][]>()
+  const add = (line: number, from: number, to: number) => parts.set(line, [...(parts.get(line) ?? []), [from, to]])
+  for (const { type, loc } of comments) {
+    if (!loc) continue
+    const [first, last] = [loc.start.line - 1, loc.end.line - 1]
+    if (type === 'CommentLine' && !parts.has(first)) continue // /* one */ // two
+    if (first === last) add(first, loc.start.column, loc.end.column)
+    else {
+      add(first, loc.start.column, Infinity)
+      for (let i = first + 1; i < last; i++) map[i] = true
+      add(last, 0, loc.end.column)
+    }
+  }
+  for (const [i, ranges] of parts) {
+    let at = 0
+    let code = ''
+    for (const [from, to] of ranges) {
+      code += lines[i]?.slice(at, from) ?? ''
+      at = to
+    }
+    map[i] = (code + (at === Infinity ? '' : lines[i]?.slice(at) ?? '')).trim() === ''
+  }
+  return map
+}
+
+/**
  * Check if a line is a comment (single-line or inside block comment)
  */
 export function isCommentLine(lines: string[], lineIndex: number, commentMap: boolean[]): boolean {
   if (commentMap[lineIndex]) return true
   const trimmed = lines[lineIndex]?.trim() ?? ''
   return trimmed.startsWith('//')
+}
+
+// What regex fallbacks blank out: comments, and string and template literals.
+// One alternation, so whichever starts first wins (`'https://...'` stays a string).
+// Template `${}` nesting and regex literals aren't understood.
+const NON_CODE = /\/\/.*|\/\*[\s\S]*?\*\/|'(?:[^'\\\n]|\\[\s\S])*'|"(?:[^"\\\n]|\\[\s\S])*"|`(?:[^`\\]|\\[\s\S])*`/g
+
+/** `source` with comments, and string contents too if `strings`, turned to spaces; offsets and line breaks are kept */
+export function blankOut(source: string, strings: boolean): string {
+  const blank = (s: string) => s.replace(/[^\n]/g, ' ')
+  return source.replace(NON_CODE, m =>
+    m[0] === '/' ? blank(m) : strings ? m[0] + blank(m.slice(1, -1)) + m[0] : m)
+}
+
+/** Index of the `}` that closes the `{` at `open` in blanked-out `code`, or -1 */
+export function closingBrace(code: string, open: number): number {
+  let depth = 0
+  for (let i = open; i < code.length; i++) {
+    if (code[i] === '{') depth++
+    else if (code[i] === '}' && --depth === 0) return i
+  }
+  return -1
+}
+
+// The rules a file turns off in the comments it starts with. Read once: a file can have thousands of findings
+const disabledByFile = new WeakMap<string[], Set<string>>()
+
+function disabledIn(lines: string[]): Set<string> {
+  let disabled = disabledByFile.get(lines)
+  if (disabled) return disabled
+  disabledByFile.set(lines, disabled = new Set())
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    // The first line of code. A comment is -- in SQL and # in a .env file, and #! starts a script
+    if (!/^(?:\/\/|\/\*|--|#)/.test(trimmed)) break
+    const match = trimmed.match(/prodlint-disable\s+(.+)/)
+    for (const id of match ? match[1].split(/[\s,]+/) : []) if (id) disabled.add(id)
+  }
+  return disabled
 }
 
 /**
@@ -82,23 +156,11 @@ export function isLineSuppressed(
   lineIndex: number,
   ruleId: string,
 ): boolean {
-  // Check file-level disable
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (trimmed === '' || trimmed.startsWith('//') || trimmed.startsWith('/*')) {
-      const match = trimmed.match(/prodlint-disable\s+(.+)/)
-      if (match) {
-        const ids = match[1].split(/[\s,]+/).filter(Boolean)
-        if (ids.includes(ruleId)) return true
-      }
-      continue
-    }
-    break // Stop at first non-comment, non-empty line
-  }
+  if (disabledIn(lines).has(ruleId)) return true
 
   // Check line-level disable (previous line)
   if (lineIndex > 0) {
-    const prevLine = lines[lineIndex - 1].trim()
+    const prevLine = (lines[lineIndex - 1] ?? '').trim()
     const match = prevLine.match(/prodlint-disable-next-line\s+(.+)/)
     if (match) {
       const ids = match[1].split(/[\s,]+/).filter(Boolean)
@@ -113,8 +175,11 @@ export function isLineSuppressed(
  * Check if a file path looks like a test/spec file
  */
 export function isTestFile(relativePath: string): boolean {
-  return /\.(test|spec)\.[jt]sx?$/.test(relativePath) ||
-    /(?:^|\/)__tests__\//.test(relativePath) ||
+  // app/api/test/route.ts is served like any other route: only the folders above app/ or pages/ say it's a test
+  if (isApiRoute(relativePath) && !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(relativePath)) relativePath = relativePath.replace(/(^|\/)(?:app|pages)\/.*$/, '$1')
+  return /\.(test|spec)\.[cm]?[jt]sx?$/.test(relativePath) ||
+    // Jest's __tests__ and __mocks__, jscodeshift's __testfixtures__
+    /(?:^|\/)__(?:tests|testfixtures|fixtures|mocks)__\//.test(relativePath) ||
     /(?:^|\/)tests?\//.test(relativePath) ||
     /(?:^|\/)fixtures?\//.test(relativePath) ||
     /(?:^|\/)mocks?\//.test(relativePath)
@@ -136,21 +201,33 @@ export function isScriptFile(relativePath: string): boolean {
  */
 export function isConfigFile(relativePath: string): boolean {
   const name = relativePath.split('/').pop() ?? ''
-  return /\.config\.[jt]sx?$/.test(name) ||
-    /\.config\.(mjs|cjs)$/.test(name) ||
-    name.startsWith('.env') ||
-    name === 'next.config.js' ||
-    name === 'next.config.ts' ||
-    name === 'next.config.mjs' ||
-    name === 'tailwind.config.ts' ||
-    name === 'tailwind.config.js' ||
-    name === 'postcss.config.js' ||
-    name === 'postcss.config.mjs' ||
-    name === 'tsconfig.json' ||
-    name === 'jest.config.ts' ||
-    name === 'jest.config.js' ||
-    name === 'vitest.config.ts' ||
-    name === 'vitest.config.mts'
+  return /\.config\.[cm]?[jt]sx?$/.test(name) || name.startsWith('.env') || name === 'tsconfig.json'
+}
+
+// A word that says auth, in a name or a module path. "Author" isn't auth.
+const AUTH_WORD = /^(?:auth(?!or(?:s|ed|ing|ship)?$)|session)/i
+const NO_AUTH_WORD = /^(?:without|no|non|skip|bypass|optional|public|anon|anonymous|guest)$/i
+
+/**
+ * Split a name or a module path into words:
+ * withApiAuthRequired → with Api Auth Required; '@auth0/nextjs-auth0' → auth0 nextjs auth0
+ */
+export function nameWords(name: string): string[] {
+  return name.split(/[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/).filter(Boolean)
+}
+
+/**
+ * Check if a name has a word that says it goes without auth: publicAction, optionalAuth
+ */
+export function saysNoAuth(name: string): boolean {
+  return nameWords(name).some(word => NO_AUTH_WORD.test(word))
+}
+
+/**
+ * Check if a name has an auth or session word, and none that says the opposite
+ */
+export function saysAuth(name: string): boolean {
+  return nameWords(name).some(word => AUTH_WORD.test(word)) && !saysNoAuth(name)
 }
 
 /**

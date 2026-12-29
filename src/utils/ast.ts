@@ -1,3 +1,4 @@
+import { work } from './work.js'
 import { parse } from '@babel/parser'
 import type { ParseResult } from '@babel/parser'
 import type {
@@ -25,7 +26,7 @@ export type { ParseResult }
 export function parseFile(content: string, fileName: string): ParseResult<File> | null {
   const plugins: any[] = ['decorators']
 
-  if (/\.tsx?$/.test(fileName)) {
+  if (/\.(?:tsx?|[mc]ts)$/.test(fileName)) {
     plugins.push('typescript')
   }
   if (/\.[jt]sx$/.test(fileName)) {
@@ -37,15 +38,39 @@ export function parseFile(content: string, fileName: string): ParseResult<File> 
   }
 
   try {
-    return parse(content, {
+    const ast = parse(content, {
       sourceType: 'module',
       allowImportExportEverywhere: true,
       allowReturnOutsideFunction: true,
+      errorRecovery: true,
       plugins,
     })
+    // a?.b and a?.() are what a.b and a() are to every rule. As types of their own, each place that
+    // doesn't list them is blind to code that only guards against null
+    if (content.includes('?.')) {
+      walkAST(ast.program, (node) => {
+        if (node.type === 'OptionalMemberExpression') (node as Node).type = 'MemberExpression'
+        else if (node.type === 'OptionalCallExpression') (node as Node).type = 'CallExpression'
+      })
+    }
+    return ast
   } catch {
     return null
   }
+}
+
+/**
+ * Strip what wraps an expression without changing what it is:
+ * x as T, x satisfies T, x!, <T>x, (x), await x
+ */
+export function unwrapExpression(node: Node): Node {
+  while (
+    node.type === 'TSAsExpression' || node.type === 'TSSatisfiesExpression' || node.type === 'TSNonNullExpression' ||
+    node.type === 'TSTypeAssertion' || node.type === 'ParenthesizedExpression' || node.type === 'AwaitExpression'
+  ) {
+    node = node.type === 'AwaitExpression' ? node.argument : node.expression
+  }
+  return node
 }
 
 /**
@@ -59,22 +84,36 @@ export function walkAST(
 ): void {
   if (!node || typeof node !== 'object') return
 
-  visitor(node, parent)
+  // A list of what's left, not a call for each level: a query put together from thousands of
+  // strings is a tree that deep, and running out of stack would end the scan
+  const left: (Node | null)[] = [node, parent]
+  while (left.length > 0) {
+    const above = left.pop() as Node | null
+    const current = left.pop() as Node
+    work()
+    visitor(current, above)
+    pushChildren(left, current)
+  }
+}
 
+/** Adds a node's children to a list that's read from its end, each with its parent after it: the first is read first */
+function pushChildren(left: (Node | null)[], node: Node): void {
+  const from = left.length
   for (const key of Object.keys(node)) {
     if (key === 'start' || key === 'end' || key === 'loc' || key === 'type') continue
     const val = (node as any)[key]
     if (Array.isArray(val)) {
-      for (const item of val) {
-        if (item && typeof item === 'object' && item.type) {
-          walkAST(item, visitor, node)
-        }
-      }
+      for (const item of val) if (item && typeof item === 'object' && item.type) left.push(node, item)
     } else if (val && typeof val === 'object' && val.type) {
-      walkAST(val, visitor, node)
+      left.push(node, val)
     }
   }
+  // Pushed as parent, child and turned around: child, parent, with the last child first
+  for (let a = from, b = left.length - 1; a < b; a++, b--) [left[a], left[b]] = [left[b], left[a]]
 }
+
+// Prisma's raw queries. As a tag, each sends what the template interpolates as parameters
+const PRISMA_RAW_TAG = /^\$(?:queryRaw|executeRaw)$/
 
 /**
  * Check if a node is a tagged template expression with a known safe SQL tag.
@@ -82,13 +121,14 @@ export function walkAST(
 export function isTaggedTemplateSql(node: TaggedTemplateExpression): boolean {
   const tag = node.tag
 
-  // sql`...`
-  if (tag.type === 'Identifier' && tag.name === 'sql') return true
+  // sql`...`, or $queryRaw`...` taken off its client
+  if (tag.type === 'Identifier' && (tag.name === 'sql' || PRISMA_RAW_TAG.test(tag.name))) return true
 
-  // Prisma.sql`...`, db.sql`...`, db.query`...`
+  // Prisma.sql`...`, db.sql`...`, db.query`...`, and prisma.$queryRaw`...` or tx.$executeRaw`...`
+  // on any receiver. A type argument, prisma.$queryRaw<Row[]>`...`, is on the node, not on the tag
   if (tag.type === 'MemberExpression') {
     const prop = tag.property
-    if (prop.type === 'Identifier' && (prop.name === 'sql' || prop.name === 'query' || prop.name === 'raw')) {
+    if (prop.type === 'Identifier' && (prop.name === 'sql' || prop.name === 'query' || prop.name === 'raw' || PRISMA_RAW_TAG.test(prop.name))) {
       return true
     }
   }
@@ -155,6 +195,8 @@ export function findLoopsAST(ast: ParseResult<File>): LoopRange[] {
 export interface ImportSource {
   source: string
   line: number
+  /** `import type`, which is gone once it's compiled */
+  typeOnly?: boolean
 }
 
 /**
@@ -167,7 +209,9 @@ export function getImportSources(ast: ParseResult<File>): ImportSource[] {
     // import ... from 'x'
     if (node.type === 'ImportDeclaration') {
       const decl = node as ImportDeclaration
-      sources.push({ source: decl.source.value, line: decl.loc?.start.line ?? 1 })
+      const typeOnly = decl.importKind === 'type' ||
+        (decl.specifiers.length > 0 && decl.specifiers.every(s => s.type === 'ImportSpecifier' && s.importKind === 'type'))
+      sources.push({ source: decl.source.value, line: decl.loc?.start.line ?? 1, ...(typeOnly && { typeOnly }) })
     }
 
     // const x = require('y') or dynamic import('x')
@@ -277,23 +321,37 @@ export function findUseEffectRanges(ast: ParseResult<File>): Array<{ start: numb
 }
 
 /**
- * Check if any node in a subtree matches a predicate.
+ * Check if any node in a subtree matches a predicate, not going into the nodes in `skip`.
  */
-export function subtreeContains(node: Node, predicate: (n: Node) => boolean): boolean {
-  if (predicate(node)) return true
-  for (const key of Object.keys(node)) {
-    if (key === 'start' || key === 'end' || key === 'loc' || key === 'type') continue
-    const val = (node as any)[key]
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        if (item && typeof item === 'object' && item.type) {
-          if (subtreeContains(item, predicate)) return true
-        }
-      }
-    } else if (val && typeof val === 'object' && val.type) {
-      if (subtreeContains(val, predicate)) return true
-    }
+export function subtreeContains(
+  node: Node,
+  predicate: (n: Node, parent: Node | null) => boolean,
+  skip?: Set<Node>,
+  parent: Node | null = null,
+): boolean {
+  const left: (Node | null)[] = [node, parent]
+  while (left.length > 0) {
+    const above = left.pop() as Node | null
+    const current = left.pop() as Node
+    if (skip?.has(current)) continue
+    work()
+    if (predicate(current, above)) return true
+    pushChildren(left, current)
   }
   return false
 }
 
+// The source with these nodes' code blanked out, keeping offsets
+export function blankNodes(content: string, nodes: { start?: number | null; end?: number | null }[]): string {
+  work(content.length / 100)
+  const ranges = nodes.filter(n => typeof n.start === 'number' && typeof n.end === 'number').sort((a, b) => a.start! - b.start!)
+  let code = ''
+  let at = 0
+  for (const { start, end } of ranges) {
+    if (end! <= at) continue
+    const from = Math.max(start!, at)
+    code += content.slice(at, from) + ' '.repeat(end! - from)
+    at = end!
+  }
+  return code + content.slice(at)
+}

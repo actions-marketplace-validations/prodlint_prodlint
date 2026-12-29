@@ -5,6 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { moveUnreleased, releaseNotes } = require('./release-notes.cjs');
 
 const root = path.join(__dirname, '..');
 const rootPkgPath = path.join(root, 'package.json');
@@ -25,7 +26,7 @@ function writeIfChanged(relPath, before, after) {
 
   const out = isCrlf ? normalize(after).replace(/\n/g, '\r\n') : after;
   fs.writeFileSync(path.join(root, relPath), out);
-  written.push(relPath);
+  if (!written.includes(relPath)) written.push(relPath);
 }
 
 // server.json — both the top-level version and the npm package entry.
@@ -41,7 +42,7 @@ if (server.packages?.[0] && server.packages[0].version !== version) {
 }
 writeIfChanged('server.json', serverRaw, JSON.stringify(server, null, 2) + '\n');
 
-// packages/prodlint-mcp — version and its dependency range on the scanner.
+// packages/prodlint-mcp — version and the exact scanner version it starts.
 const mcpRel = 'packages/prodlint-mcp/package.json';
 const mcpRaw = fs.readFileSync(path.join(root, mcpRel), 'utf8');
 const mcp = JSON.parse(mcpRaw);
@@ -49,9 +50,9 @@ if (mcp.version !== version) {
   edits.push(`prodlint-mcp version: ${mcp.version} -> ${version}`);
   mcp.version = version;
 }
-if (mcp.dependencies.prodlint !== `^${version}`) {
-  edits.push(`prodlint-mcp deps.prodlint: ${mcp.dependencies.prodlint} -> ^${version}`);
-  mcp.dependencies.prodlint = `^${version}`;
+if (mcp.dependencies.prodlint !== version) {
+  edits.push(`prodlint-mcp deps.prodlint: ${mcp.dependencies.prodlint} -> ${version}`);
+  mcp.dependencies.prodlint = version;
 }
 writeIfChanged(mcpRel, mcpRaw, JSON.stringify(mcp, null, 2) + '\n');
 
@@ -65,9 +66,21 @@ const textTargets = [
     pattern: /^\s*prodlint v\d+\.\d+\.\d+$/m,
   },
   {
+    // The object --json prints starts with the version, and so does the README's example of it.
+    file: 'README.md',
+    label: 'README --json example',
+    pattern: /^\s*"version": "\d+\.\d+\.\d+",$/m,
+  },
+  {
     file: 'tests/reporter.test.ts',
     label: 'reporter test fixture',
     pattern: /^\s*version: '\d+\.\d+\.\d+',$/m,
+  },
+  {
+    // The action runs this exact version, so each action tag pins the scanner it ships with.
+    file: 'action.yml',
+    label: 'action.yml scanner pin',
+    pattern: /^.*\bnpx -y prodlint@\d+\.\d+\.\d+\b.*$/m,
   },
 ];
 
@@ -93,6 +106,20 @@ for (const { file, label, pattern } of textTargets) {
     edits.push(`${label}: ${before.trim()} -> ${before.trim().replace(SEMVER, version)}`);
   }
   writeIfChanged(file, raw, updated);
+}
+
+// CHANGELOG.md — the [Unreleased] entries become this version's section, which release.yml
+// publishes as the GitHub Release. A version with nothing to say stops here, not after npm.
+const changelogRaw = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
+if (!releaseNotes(changelogRaw, version)) {
+  const today = new Date().toISOString().slice(0, 10);
+  const moved = moveUnreleased(changelogRaw, version, today);
+  if (!releaseNotes(moved, version)) {
+    console.error(`\nCHANGELOG.md: nothing under "## [Unreleased]" to release as ${version}.`);
+    process.exit(1);
+  }
+  edits.push(`CHANGELOG.md: [Unreleased] -> [${version}] - ${today}`);
+  writeIfChanged('CHANGELOG.md', changelogRaw, moved);
 }
 
 console.log(`Syncing everything to v${version}`);

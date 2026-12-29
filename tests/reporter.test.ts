@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { reportSummary, reportSarif, reportJson } from '../src/reporter.js'
+import { reportSummary, reportSarif, reportJson, reportPretty } from '../src/reporter.js'
 import type { ScanResult, Finding } from '../src/types.js'
 
 function makeFinding(overrides: Partial<Finding> = {}): Finding {
@@ -17,7 +17,7 @@ function makeFinding(overrides: Partial<Finding> = {}): Finding {
 
 function makeResult(overrides: Partial<ScanResult> = {}): ScanResult {
   return {
-    version: '0.10.0',
+    version: '0.12.0',
     scannedPath: '.',
     filesScanned: 5,
     scanDurationMs: 42,
@@ -90,6 +90,90 @@ describe('reportSummary', () => {
     expect(output).toContain('Warning one')
     expect(output).not.toContain('Info should not show')
   })
+
+  // Findings come in file order. Three warnings in the first file used to fill the list and
+  // leave every critical finding out of a summary that said FAIL.
+  it('lists critical findings before warnings', () => {
+    const findings = [
+      makeFinding({ severity: 'warning', file: 'a.ts', message: 'Warning A' }),
+      makeFinding({ severity: 'warning', file: 'a.ts', message: 'Warning B' }),
+      makeFinding({ severity: 'warning', file: 'a.ts', message: 'Warning C' }),
+      makeFinding({ severity: 'critical', file: 'z.ts', message: 'Critical first' }),
+      makeFinding({ severity: 'critical', file: 'z.ts', message: 'Critical second' }),
+    ]
+    const output = reportSummary(makeResult({ findings, summary: { critical: 2, warning: 3, info: 0 } }))
+    const order = ['Critical first', 'Critical second', 'Warning A'].map(m => output.indexOf(m))
+    expect(order.every(i => i >= 0)).toBe(true)
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+    expect(output).not.toContain('Warning B')
+  })
+
+  it('counts in the singular and the plural', () => {
+    const one = reportSummary(makeResult({ findings: [makeFinding()], summary: { critical: 0, warning: 1, info: 0 } }))
+    expect(one).toContain('1 warning ')
+    const two = reportSummary(makeResult({ findings: [makeFinding(), makeFinding()], summary: { critical: 0, warning: 2, info: 0 } }))
+    expect(two).toContain('2 warnings')
+  })
+
+  it('says when findings were filtered out', () => {
+    const output = reportSummary(makeResult({ overallScore: 80 }), { hidden: 4 })
+    expect(output).toContain('4 not shown')
+    expect(output).not.toContain('no issues')
+  })
+})
+
+describe('reportPretty', () => {
+  it('counts in the singular and the plural', () => {
+    const output = reportPretty(makeResult({
+      filesScanned: 1,
+      findings: [makeFinding()],
+      summary: { critical: 0, warning: 1, info: 0 },
+      categoryScores: [
+        { category: 'security', score: 98, findingCount: 1 },
+        { category: 'reliability', score: 100, findingCount: 0 },
+        { category: 'performance', score: 96, findingCount: 2 },
+        { category: 'ai-quality', score: 100, findingCount: 0 },
+      ],
+    }))
+    expect(output).toContain('Scanned 1 file ')
+    expect(output).toContain('1 warning')
+    expect(output).not.toContain('1 warnings')
+    expect(output).toContain('(1 issue)')
+    expect(output).toContain('(2 issues)')
+    expect(output).toContain('(0 issues)')
+  })
+
+  it("doesn't call a filtered scan clean", () => {
+    // --profile startup on a project with only warnings: nothing to list, scores below 100
+    const filtered = reportPretty(makeResult({ overallScore: 91 }), { hidden: 12 })
+    expect(filtered).not.toContain('No issues found')
+    expect(filtered).toContain('12 findings not shown')
+
+    expect(reportPretty(makeResult())).toContain('No issues found!')
+  })
+})
+
+// File names and import names come from the scanned repo. GitHub Actions runs a line that starts
+// with ::error or ::add-mask as a command.
+describe('text from the scanned repo', () => {
+  const finding = makeFinding({
+    severity: 'critical',
+    file: '::error::a\n::warning::b.ts',
+    message: 'Package "y\n::error file=app.js::forged\u001b[2J" is imported',
+    fix: 'npm install y\n::stop-commands::x',
+  })
+  const result = makeResult({ findings: [finding], summary: { critical: 1, warning: 0, info: 0 } })
+
+  it.each([['pretty', reportPretty], ['summary', reportSummary]])('stays on its line in the %s report', (_, report) => {
+    const output = report(result)
+    expect(output).toContain('Package "y\\n::error file=app.js::forged\\u001b[2J" is imported')
+    expect(output).not.toContain('\u001b[2J')
+    expect(output.split('\n').filter(line => line.replace(/\u001b\[\d+m/g, '').trimStart().startsWith('::'))).toEqual([])
+  })
+
+  it('is kept as it is in JSON, which escapes it', () => {
+    expect(JSON.parse(reportJson(result)).findings[0].file).toBe(finding.file)
+  })
 })
 
 describe('reportSarif', () => {
@@ -127,7 +211,19 @@ describe('reportSarif', () => {
     expect(sarifResult.locations[0].physicalLocation.artifactLocation.uri).toBe('src/config.ts')
     expect(sarifResult.locations[0].physicalLocation.region.startLine).toBe(5)
     expect(sarifResult.locations[0].physicalLocation.region.startColumn).toBe(3)
-    expect(sarifResult.fixes[0].description.text).toBe('Move to environment variable')
+  })
+
+  // SARIF 2.1.0 requires every fix to carry artifactChanges (at least one); prodlint's fixes
+  // are prose hints, not edits, so they go in the result's property bag instead
+  it('emits no fixes without artifactChanges, and keeps the fix hint', () => {
+    const findings = [makeFinding({ fix: 'Move to environment variable' })]
+    const sarif = JSON.parse(reportSarif(makeResult({ findings })))
+
+    const sarifResult = sarif.runs[0].results[0]
+    for (const fix of sarifResult.fixes ?? []) {
+      expect(fix.artifactChanges?.length).toBeGreaterThan(0)
+    }
+    expect(sarifResult.properties.fix).toBe('Move to environment variable')
   })
 
   it('maps severity levels correctly', () => {
@@ -164,6 +260,7 @@ describe('reportSarif', () => {
     const sarif = JSON.parse(reportSarif(result))
 
     expect(sarif.runs[0].results[0].fixes).toBeUndefined()
+    expect(sarif.runs[0].results[0].properties).toBeUndefined()
   })
 
   it('normalizes backslashes in file paths', () => {
@@ -173,5 +270,28 @@ describe('reportSarif', () => {
 
     expect(sarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri)
       .toBe('src/lib/config.ts')
+  })
+})
+
+describe('a scan with nothing in it, or with something critical', () => {
+  // A folder of Python with a key in it got 100/100, "No issues found!" and a green badge
+  it("gives no score to a folder without JavaScript or TypeScript", () => {
+    const empty = makeResult({ filesScanned: 0 })
+    for (const report of [reportPretty(empty), reportSummary(empty)]) {
+      expect(report).toContain('nothing to score')
+      expect(report).not.toMatch(/100|PASS|No issues found|badge/)
+    }
+  })
+
+  it('still shows findings where no source file was read', () => {
+    const onlyConfig = makeResult({ filesScanned: 0, findings: [makeFinding({ severity: 'critical' })], summary: { critical: 1, warning: 0, info: 0 } })
+    expect(reportPretty(onlyConfig)).toContain('Test finding')
+    expect(reportSummary(onlyConfig)).toContain('FAIL')
+  })
+
+  it("doesn't offer a badge for a project with criticals", () => {
+    expect(reportPretty(makeResult())).toContain('img.shields.io')
+    const critical = makeResult({ overallScore: 90, findings: [makeFinding({ severity: 'critical' })], summary: { critical: 1, warning: 0, info: 0 } })
+    expect(reportPretty(critical)).not.toContain('img.shields.io')
   })
 })
